@@ -48,10 +48,16 @@ export async function startOpticalReceiver(
   }
 
   try {
+    // Asking for up to 120fps was actually counterproductive: most rear
+    // cameras don't support it, and asking for a range the hardware can't
+    // hit makes some Android devices fall back to a browser-chosen default
+    // that can be *lower* than plain 30fps, or renegotiate mid-stream. 30
+    // is realistic and broadly supported, and still gives ~3 samples per
+    // 100ms chip, which is all the decoder needs.
     stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: 'environment' },
-        frameRate: { ideal: 60, max: 120 },
+        frameRate: { ideal: 30 },
       },
     });
   } catch {
@@ -59,6 +65,31 @@ export async function startOpticalReceiver(
     opts.onResult({ status: 'no-sync' });
     return { stop: () => {} };
   }
+
+  // Best-effort: explicitly request continuous auto-exposure/focus/white-
+  // balance. Some Android camera stacks default a getUserMedia track to a
+  // single-shot ("once") exposure lock taken at stream start, before the
+  // sender's light is even in frame — once locked like that, a bright
+  // light entering later reads as badly overexposed for the rest of the
+  // session, which is a big part of why the receiver frame can look like
+  // it "goes blank." Forcing continuous mode keeps the camera re-metering
+  // instead of freezing on that first, wrong exposure. Not all browsers
+  // expose these controls; this is deliberately silent-fail.
+  const track = stream.getVideoTracks()[0];
+  const lockAutoAdjustments = async () => {
+    const caps = track.getCapabilities?.() as (MediaTrackCapabilities & Record<string, unknown>) | undefined;
+    const advanced: Record<string, unknown>[] = [];
+    if (caps && 'exposureMode' in caps) advanced.push({ exposureMode: 'continuous' });
+    if (caps && 'whiteBalanceMode' in caps) advanced.push({ whiteBalanceMode: 'continuous' });
+    if (caps && 'focusMode' in caps) advanced.push({ focusMode: 'continuous' });
+    if (advanced.length === 0) return;
+    try {
+      await track.applyConstraints({ advanced: advanced as MediaTrackConstraintSet[] });
+    } catch {
+      // Not supported on this device/browser — fine, auto mode continues.
+    }
+  };
+  void lockAutoAdjustments();
 
   videoEl.srcObject = stream;
   await videoEl.play().catch(() => {});
@@ -73,6 +104,15 @@ export async function startOpticalReceiver(
   const startTime = performance.now();
   let lastDecodeAttempt = 0;
   let sawAnySync = false;
+  // How long the frame has shown essentially no brightness variation —
+  // either a blown-out white frame (light source too close/direct) or a
+  // crushed black one (camera hasn't recovered from the last flash yet).
+  // Either way the decoder has nothing to work with, and the difference
+  // between "no signal present" and "signal present but frame is blank"
+  // is exactly the diagnosis a user staring at a black preview needs.
+  let flatSinceMs: number | null = null;
+  const FLAT_VARIANCE_THRESHOLD = 4;
+  const FLAT_REPORT_AFTER_MS = 2500;
 
   const stop = () => {
     if (stopped) return;
@@ -83,20 +123,28 @@ export async function startOpticalReceiver(
 
   const sampleBrightness = (): number => {
     if (!ctx || videoEl.readyState < 2) return -1;
-    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-    // Sample the center 50% box — the region the user is expected to point
-    // at the sender's flashlight/screen.
-    const boxSize = Math.floor(canvas.width * 0.5);
-    const offset = Math.floor((canvas.width - boxSize) / 2);
-    const frame = ctx.getImageData(offset, offset, boxSize, boxSize).data;
-    let total = 0;
-    let count = 0;
-    for (let i = 0; i < frame.length; i += 4) {
-      // Perceptual luma approximation.
-      total += 0.299 * frame[i] + 0.587 * frame[i + 1] + 0.114 * frame[i + 2];
-      count++;
+    try {
+      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      // Sample the center 50% box — the region the user is expected to
+      // point at the sender's flashlight/screen.
+      const boxSize = Math.floor(canvas.width * 0.5);
+      const offset = Math.floor((canvas.width - boxSize) / 2);
+      const frame = ctx.getImageData(offset, offset, boxSize, boxSize).data;
+      let total = 0;
+      let count = 0;
+      for (let i = 0; i < frame.length; i += 4) {
+        // Perceptual luma approximation.
+        total += 0.299 * frame[i] + 0.587 * frame[i + 1] + 0.114 * frame[i + 2];
+        count++;
+      }
+      return count > 0 ? total / count : -1;
+    } catch {
+      // Camera can throw transiently while the browser is still
+      // renegotiating settings (e.g. right after an exposure/torch
+      // constraint change) — treat as "no sample this frame" rather than
+      // crashing the whole receive loop.
+      return -1;
     }
-    return count > 0 ? total / count : -1;
   };
 
   const tick = () => {
@@ -117,14 +165,31 @@ export async function startOpticalReceiver(
         if (s.brightness < min) min = s.brightness;
         if (s.brightness > max) max = s.brightness;
       }
+      const variance = max - min;
       // Not enough contrast yet to say anything meaningful — treat as 0
       // rather than fabricate a level from noise.
-      const level: 0 | 1 = max - min > 8 ? (brightness > (min + max) / 2 ? 1 : 0) : 0;
+      const level: 0 | 1 = variance > 8 ? (brightness > (min + max) / 2 ? 1 : 0) : 0;
+
+      if (variance < FLAT_VARIANCE_THRESHOLD) {
+        if (flatSinceMs === null) flatSinceMs = elapsed;
+      } else {
+        flatSinceMs = null;
+      }
 
       samples.push({ t: elapsed, level });
       while (samples.length > 0 && elapsed - samples[0].t > SAMPLE_WINDOW_MS) {
         samples.shift();
       }
+    }
+
+    if (!sawAnySync && flatSinceMs !== null && elapsed - flatSinceMs > FLAT_REPORT_AFTER_MS) {
+      const isDark = brightnessHistory.length > 0 && brightnessHistory[brightnessHistory.length - 1].brightness < 60;
+      opts.onStatus({
+        phase: 'syncing',
+        message: isDark
+          ? 'Camera view looks dark — make sure the sender is actually flashing and in frame.'
+          : 'Camera view looks washed out — move the sender\u2019s light back a little so the frame isn\u2019t fully blown out.',
+      });
     }
 
     if (elapsed - lastDecodeAttempt > DECODE_INTERVAL_MS && samples.length > 10) {

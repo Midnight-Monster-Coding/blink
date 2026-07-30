@@ -40,6 +40,13 @@ export function LightReceiver() {
     setAttempt((a) => a + 1);
   };
 
+  const stopListening = () => {
+    handleRef.current?.stop();
+    setStatus({ phase: 'failed', message: 'Stopped.' });
+  };
+
+  const isListening = status.phase === 'requesting-permission' || status.phase === 'syncing' || status.phase === 'validating';
+
   return (
     <div className="panel">
       <h2 className="section-title">Receive with light</h2>
@@ -54,6 +61,12 @@ export function LightReceiver() {
       <StateBadge phase={status.phase} message={status.message} />
 
       {result !== null && <TypewriterText text={result} />}
+
+      {isListening && (
+        <button className="secondary-button" onClick={stopListening}>
+          Stop
+        </button>
+      )}
 
       {status.phase === 'failed' && (
         <button className="secondary-button" onClick={retry}>

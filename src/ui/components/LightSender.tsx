@@ -6,82 +6,138 @@ import { ChipPulse } from './ChipPulse';
 type SendPhase = 'idle' | 'checking-torch' | 'transmitting' | 'done';
 
 const PULSE_WINDOW = 64;
+// How often (in chips) we update the on-screen trace/progress. The flash
+// itself is updated on *every* chip via a direct DOM write below — this
+// throttle only applies to the decorative React-rendered parts, so a big
+// ChipPulse re-render can never delay the actual signal.
+const UI_UPDATE_EVERY_N_CHIPS = 2;
 
 export function LightSender() {
   const [message, setMessage] = useState('');
   const [phase, setPhase] = useState<SendPhase>('idle');
   const [usingTorch, setUsingTorch] = useState<boolean | null>(null);
-  const [screenFlashOn, setScreenFlashOn] = useState(false);
+  const [torchWarning, setTorchWarning] = useState(false);
   const [visibleChips, setVisibleChips] = useState<(0 | 1)[]>([]);
   const [progress, setProgress] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const torchRef = useRef<TorchController | null>(null);
+  // The flash overlay is mutated directly through this ref, bypassing
+  // React state entirely. Going through setState + re-render for every
+  // single 100ms chip ties the *signal itself* to however fast React
+  // happens to reconcile the rest of the tree (progress text, the 64-node
+  // chip trace, etc). On slower/mobile hardware that reconciliation can
+  // occasionally take long enough to blur or drop a toggle — which reads
+  // to the receiving camera as a garbled or missing chip. Writing
+  // `style.backgroundColor` straight to the DOM makes each toggle paint
+  // as soon as the browser can, independent of anything else re-rendering.
+  const flashRef = useRef<HTMLDivElement | null>(null);
+
+  const cleanupTorch = () => {
+    torchRef.current?.setTorch(false).catch(() => {});
+    torchRef.current?.stop();
+    torchRef.current = null;
+  };
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
-      torchRef.current?.stop();
+      cleanupTorch();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const setFlash = (on: boolean) => {
+    if (flashRef.current) {
+      flashRef.current.style.backgroundColor = on ? '#fff' : '#000';
+    }
+  };
 
   const handleSend = async () => {
     const text = message.trim();
     if (!text) return;
 
     setPhase('checking-torch');
-    const torch = await acquireTorch();
-    torchRef.current = torch;
-    setUsingTorch(!!torch);
+    setTorchWarning(false);
 
+    // Watchdog: no matter what goes wrong below (a hung permission prompt,
+    // a torch call that never settles, an unexpected exception), this
+    // guarantees the transmission is force-stopped and the UI unstuck
+    // rather than blinking or sitting "checking…" forever. Duration is the
+    // full expected transmit time plus generous slack for the torch
+    // self-test and any retries.
     const chips: Chip[] = encodeTransmission(text);
+    const expectedMs = chips.length * HALF_BIT_MS;
+    const watchdog = setTimeout(
+      () => {
+        abortRef.current?.abort();
+      },
+      expectedMs + 8000,
+    );
+
     const abortController = new AbortController();
     abortRef.current = abortController;
 
-    setPhase('transmitting');
-    setProgress(0);
-    setVisibleChips([]);
+    try {
+      const torch = await acquireTorch();
+      if (abortController.signal.aborted) {
+        torch?.stop();
+        return;
+      }
+      torchRef.current = torch;
+      setUsingTorch(!!torch);
 
-    await runChipSchedule(
-      chips,
-      HALF_BIT_MS,
-      async (level, index, total) => {
-        setVisibleChips((prev) => {
-          const next = [...prev, level];
-          return next.length > PULSE_WINDOW ? next.slice(next.length - PULSE_WINDOW) : next;
-        });
-        setProgress(Math.round(((index + 1) / total) * 100));
-        if (torch) {
-          await torch.setTorch(level === 1);
-        } else {
-          setScreenFlashOn(level === 1);
-        }
-      },
-      abortController.signal,
-    );
+      setPhase('transmitting');
+      setProgress(0);
+      setVisibleChips([]);
+      setFlash(false);
 
-    if (torch) {
-      await torch.setTorch(false);
-      torch.stop();
-    } else {
-      setScreenFlashOn(false);
+      await runChipSchedule(
+        chips,
+        HALF_BIT_MS,
+        async (level, index, total) => {
+          if (torch) {
+            await torch.setTorch(level === 1);
+          } else {
+            setFlash(level === 1);
+          }
+          if (index % UI_UPDATE_EVERY_N_CHIPS === 0 || index === total - 1) {
+            setVisibleChips((prev) => {
+              const next = [...prev, level];
+              return next.length > PULSE_WINDOW ? next.slice(next.length - PULSE_WINDOW) : next;
+            });
+            setProgress(Math.round(((index + 1) / total) * 100));
+          }
+        },
+        abortController.signal,
+      );
+
+      if (torch?.hasFailed()) setTorchWarning(true);
+    } finally {
+      clearTimeout(watchdog);
+      setFlash(false);
+      cleanupTorch();
+      setPhase((p) => (p === 'transmitting' ? 'done' : p === 'checking-torch' ? 'idle' : p));
     }
-    setPhase('done');
   };
 
   const handleCancel = () => {
     abortRef.current?.abort();
-    torchRef.current?.setTorch(false);
-    torchRef.current?.stop();
-    setScreenFlashOn(false);
+    setFlash(false);
+    cleanupTorch();
     setPhase('idle');
   };
 
+  const isBusy = phase === 'checking-torch' || phase === 'transmitting';
   const isTransmitting = phase === 'transmitting';
   const usesScreenFlash = isTransmitting && usingTorch === false;
 
   return (
     <div className="panel">
-      {usesScreenFlash && <div className={`torch-flash-overlay ${screenFlashOn ? 'on' : ''}`} />}
+      <div
+        ref={flashRef}
+        className="torch-flash-overlay"
+        style={{ display: usesScreenFlash ? 'block' : 'none' }}
+      />
 
       <h2 className="section-title">Send with light</h2>
       <p className="section-sub">
@@ -91,9 +147,15 @@ export function LightSender() {
 
       <textarea
         className="message-input"
-        placeholder="Type your message…"
+        placeholder="Type your message… (Enter to send, Shift+Enter for a new line)"
         value={message}
         onChange={(e) => setMessage(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            if (phase === 'idle' && message.trim()) handleSend();
+          }
+        }}
         disabled={phase !== 'idle'}
         maxLength={500}
       />
@@ -104,17 +166,17 @@ export function LightSender() {
         </button>
       )}
 
-      {phase === 'checking-torch' && (
-        <button className="primary-button light-btn" disabled>
-          Checking for flashlight…
-        </button>
+      {isBusy && (
+        <>
+          <button className="secondary-button" onClick={handleCancel}>
+            {phase === 'checking-torch' ? 'Cancel' : `Stop — ${progress}%`}
+          </button>
+          {phase === 'checking-torch' && <p className="hint">Checking for a flashlight…</p>}
+        </>
       )}
 
       {isTransmitting && (
         <>
-          <button className="secondary-button" onClick={handleCancel}>
-            Cancel — {progress}%
-          </button>
           <ChipPulse chips={visibleChips} variant="light" />
           <p className="hint">
             {usingTorch ? 'Strobing flashlight' : 'Flashing screen'} at{' '}
@@ -130,12 +192,19 @@ export function LightSender() {
             <span className="led" />
             <span>Transmission finished</span>
           </div>
+          {torchWarning && (
+            <p className="hint">
+              Note: the flashlight stopped responding partway through — if the receiver didn't pick this
+              up, try again; it should fall back more reliably next time.
+            </p>
+          )}
           <button
             className="secondary-button"
             onClick={() => {
               setPhase('idle');
               setMessage('');
               setVisibleChips([]);
+              setTorchWarning(false);
             }}
           >
             Send another

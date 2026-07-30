@@ -21,8 +21,15 @@ export type { Chip };
  * sender and receiver share this constant — it's the "baud rate" of
  * Light mode. Conservative for v1 given browser torch/repaint throttling
  * (BLUEPRINT.md Section 3); tune down once real-device testing confirms
- * headroom. */
-export const HALF_BIT_MS = 100;
+ * headroom.
+ *
+ * Bumped from 100 -> 150 after real-device testing showed a phone
+ * camera's *effective* frame rate collapses for a second or two whenever
+ * auto-exposure reacts to a bright light entering the frame — which is
+ * exactly what happens every time this signal is used. At 100ms/chip that
+ * collapse could starve an entire chip window of any sample at all; 150ms
+ * leaves enough margin for a few slow frames without losing a chip. */
+export const HALF_BIT_MS = 150;
 
 /** Alternating chips at the start of every transmission. Purpose: give the
  * receiver a strong, periodic signal to lock onto before any real data
