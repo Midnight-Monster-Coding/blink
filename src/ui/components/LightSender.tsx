@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { encodeTransmission, HALF_BIT_MS, type Chip } from '../../optical/opticalCodec';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { encodeTransmission, estimateDurationMs, HALF_BIT_MS, type Chip } from '../../optical/opticalCodec';
 import { acquireTorch, runChipSchedule, type TorchController } from '../../optical/transmitter';
 import { ChipPulse } from './ChipPulse';
 
@@ -51,6 +51,12 @@ export function LightSender() {
       flashRef.current.style.backgroundColor = on ? '#fff' : '#000';
     }
   };
+
+  const estimatedSeconds = useMemo(() => {
+    const text = message.trim();
+    if (!text) return 0;
+    return Math.ceil(estimateDurationMs(encodeTransmission(text)) / 1000);
+  }, [message]);
 
   const handleSend = async () => {
     const text = message.trim();
@@ -161,9 +167,17 @@ export function LightSender() {
       />
 
       {phase === 'idle' && (
-        <button className="primary-button light-btn" onClick={handleSend} disabled={!message.trim()}>
-          Send
-        </button>
+        <>
+          <button className="primary-button light-btn" onClick={handleSend} disabled={!message.trim()}>
+            Send
+          </button>
+          {estimatedSeconds > 0 && (
+            <p className="hint">
+              Estimated send time: ~{estimatedSeconds}s (light transmission has fixed protocol overhead,
+              so even short messages take a while — hold both devices steady for the whole time).
+            </p>
+          )}
+        </>
       )}
 
       {isBusy && (

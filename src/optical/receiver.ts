@@ -5,6 +5,17 @@
  * a binary level stream, and periodically hands the rolling sample buffer
  * to opticalCodec.decodeFromSamples. Implements the explicit state machine
  * BLUEPRINT.md Section 6 requires — the UI is never left without feedback.
+ *
+ * IMPORTANT: the sample buffer must retain the *entire* transmission, not
+ * a short rolling window. It previously kept only the last 8 seconds —
+ * which sounds generous but isn't: the fixed 8-byte header alone (before
+ * any actual message content) takes ~38 seconds to strobe once the 3x
+ * repetition FEC and Manchester's 2x expansion are applied, so an 8s
+ * window was discarding the start of every transmission long before the
+ * end of it ever arrived. decodeFromSamples was therefore never once
+ * looking at a complete signal in real use, even though the pure-codec
+ * unit tests (which hand it a full sample array directly, bypassing this
+ * live-capture buffer entirely) always passed.
  */
 
 import { decodeFromSamples, HALF_BIT_MS, type LevelSample, type DecodeResult } from './opticalCodec';
@@ -20,12 +31,20 @@ export interface OpticalReceiverHandle {
   stop: () => void;
 }
 
-const SAMPLE_WINDOW_MS = 8000; // keep enough history to cover preamble + a reasonably long message
 const DECODE_INTERVAL_MS = 250; // how often we attempt a decode against the rolling buffer
 const BRIGHTNESS_HISTORY_MS = 1500; // window used for adaptive min/max thresholding
 
 export interface StartReceiverOptions {
+  /** Hard cap on total listening time, regardless of activity. Needs to be
+   * generous: even a tiny message has a fixed ~38s of protocol overhead
+   * (8-byte header + 3x FEC + Manchester) before any payload chips at all,
+   * so anything under ~60s will cut off real, in-progress transmissions. */
   timeoutMs?: number;
+  /** If nothing that looks like a toggling light signal has been seen at
+   * all by this point, give up early instead of waiting out the full
+   * timeoutMs — this is what actually keeps "camera pointed at a wall"
+   * from taking a full minute-plus to report failure. */
+  noActivityTimeoutMs?: number;
   onStatus: (status: ReceiveStatus) => void;
   onResult: (result: DecodeResult) => void;
 }
@@ -34,7 +53,18 @@ export async function startOpticalReceiver(
   videoEl: HTMLVideoElement,
   opts: StartReceiverOptions,
 ): Promise<OpticalReceiverHandle> {
-  const timeoutMs = opts.timeoutMs ?? 20000;
+  // Previously 20000 — far shorter than a real transmission ever takes
+  // (see the comment on timeoutMs above), which is why the receiver was
+  // bailing out at a fixed point instead of failing dependent on message
+  // length. 90s comfortably covers short-to-medium messages; the person
+  // can always hit Stop early if they know it's not working.
+  const timeoutMs = opts.timeoutMs ?? 90000;
+  const noActivityTimeoutMs = opts.noActivityTimeoutMs ?? 15000;
+  // The sample buffer now retains everything captured for the entire
+  // listening session (bounded by timeoutMs), not a fixed short window —
+  // see the top-of-file note on why a short rolling window silently made
+  // every real transmission undecodable regardless of any other fix.
+  const sampleWindowMs = timeoutMs + 2000;
   let stopped = false;
   let stream: MediaStream | null = null;
   let rafId: number | null = null;
@@ -113,6 +143,12 @@ export async function startOpticalReceiver(
   let flatSinceMs: number | null = null;
   const FLAT_VARIANCE_THRESHOLD = 4;
   const FLAT_REPORT_AFTER_MS = 2500;
+  // Tracks whether the brightness level has ever actually toggled — a
+  // camera pointed at a static wall never will. This is what lets us fail
+  // fast on "nothing is happening" while still giving a real, in-progress
+  // transmission the full timeoutMs to complete.
+  let lastLevel: 0 | 1 | null = null;
+  let sawAnyToggle = false;
 
   const stop = () => {
     if (stopped) return;
@@ -176,8 +212,11 @@ export async function startOpticalReceiver(
         flatSinceMs = null;
       }
 
+      if (lastLevel !== null && lastLevel !== level) sawAnyToggle = true;
+      lastLevel = level;
+
       samples.push({ t: elapsed, level });
-      while (samples.length > 0 && elapsed - samples[0].t > SAMPLE_WINDOW_MS) {
+      while (samples.length > 0 && elapsed - samples[0].t > sampleWindowMs) {
         samples.shift();
       }
     }
@@ -211,6 +250,16 @@ export async function startOpticalReceiver(
       } else if (!sawAnySync) {
         opts.onStatus({ phase: 'syncing', message: 'Listening for a signal…' });
       }
+    }
+
+    if (!sawAnyToggle && elapsed > noActivityTimeoutMs) {
+      opts.onStatus({
+        phase: 'failed',
+        message: 'No signal found. Try moving closer or aiming at the sender.',
+      });
+      opts.onResult({ status: 'no-sync' });
+      stop();
+      return;
     }
 
     if (elapsed > timeoutMs) {

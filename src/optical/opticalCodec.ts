@@ -19,17 +19,17 @@ export type { Chip };
 
 /** Duration of one Manchester chip (half-bit), in milliseconds. Both
  * sender and receiver share this constant — it's the "baud rate" of
- * Light mode. Conservative for v1 given browser torch/repaint throttling
- * (BLUEPRINT.md Section 3); tune down once real-device testing confirms
- * headroom.
+ * Light mode.
  *
- * Bumped from 100 -> 150 after real-device testing showed a phone
- * camera's *effective* frame rate collapses for a second or two whenever
- * auto-exposure reacts to a bright light entering the frame — which is
- * exactly what happens every time this signal is used. At 100ms/chip that
- * collapse could starve an entire chip window of any sample at all; 150ms
- * leaves enough margin for a few slow frames without losing a chip. */
-export const HALF_BIT_MS = 150;
+ * Previously bumped 100 -> 150 on a theory about camera frame-rate
+ * collapse during auto-exposure. Reverted: real-device testing showed the
+ * actual failure was the receiver's fixed 20s timeout being far shorter
+ * than a full transmission even at 100ms/chip — a 2-character message
+ * ("hi") already takes ~52s once the 8-byte header, 3x repetition FEC,
+ * and Manchester's 2x expansion are accounted for. That's a timeout
+ * problem (see receiver.ts), not a chip-rate problem, so this stays at
+ * the faster, less-time-wasting rate. */
+export const HALF_BIT_MS = 100;
 
 /** Alternating chips at the start of every transmission. Purpose: give the
  * receiver a strong, periodic signal to lock onto before any real data
@@ -65,6 +65,15 @@ export function encodeTransmission(text: string, repeat: number = DEFAULT_REPEAT
   const fecBits = repetitionEncode(bits, repeat);
   const dataChips = manchesterEncode(fecBits);
   return [...buildPreambleChips(), ...buildSyncChips(), ...dataChips];
+}
+
+/** How long a chip schedule will actually take to strobe, in ms. Given the
+ * fixed 8-byte header + 3x repetition FEC + Manchester's 2x expansion,
+ * even a two-character message is ~500 chips — worth surfacing up front
+ * rather than letting someone stare at a slow progress bar wondering if
+ * it's stuck. */
+export function estimateDurationMs(chips: Chip[], halfBitMs: number = HALF_BIT_MS): number {
+  return chips.length * halfBitMs;
 }
 
 export interface LevelSample {
